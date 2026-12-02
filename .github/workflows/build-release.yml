@@ -1,0 +1,219 @@
+name: Build crosslink with metrics
+
+# Rebuilds a ShieldedLabs/crosslink_monolith release from source with the `prometheus` feature, which their
+# release binaries (v19, v20) are built without, so the `[metrics]` endpoint stays closed. Nothing else changes.
+#
+#   - Run it by hand with the upstream tag (Actions > Build crosslink with metrics > Run workflow), or
+#   - let the schedule do it: it builds upstream's latest release when this repo has no release for it yet.
+#
+# The release holds `zebra-crosslink_<tag>_ubuntu` (the name the Ansible playbooks download) and its sha256.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag to build, e.g. v20
+        required: true
+        type: string
+  schedule:
+    - cron: "17 */3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ShieldedLabs/crosslink_monolith
+  # Servers run Ubuntu 24.04 (glibc 2.39, libstdc++ GLIBCXX_3.4.33): refuse a binary that needs more
+  MAX_GLIBC: "2.39"
+  MAX_GLIBCXX: "3.4.33"
+
+jobs:
+  plan:
+    name: Pick the tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            tag="$INPUT_TAG"
+          else
+            tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          [[ "$tag" =~ ^v[0-9]+(_rc[0-9]+)?$ ]] || { echo "::error::'$tag' is not a release tag like v20"; exit 1; }
+          gh api "repos/$UPSTREAM/git/ref/tags/$tag" --silent || { echo "::error::$UPSTREAM has no tag $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$EVENT" = workflow_dispatch ]; then
+              echo "::error::$tag is already released here. Delete that release first if it must be rebuilt: its checksum would change."
+              exit 1
+            fi
+            echo "$tag is already released here, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ needs.plan.outputs.tag }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    # 24.04, so the binary needs no newer glibc or libstdc++ than the servers have
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    # builds upstream's code: no write access to this repo
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Check out upstream ${{ needs.plan.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends build-essential pkg-config clang libclang-dev protobuf-compiler
+
+      - name: Install the Rust version upstream pins
+        working-directory: src/zebra-crosslink
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$channel" --profile minimal
+          rustup show active-toolchain
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/zebra-crosslink
+
+      - name: Build zebrad with prometheus
+        working-directory: src/zebra-crosslink
+        run: cargo build --locked --release --features prometheus --package zebrad --bin zebrad
+
+      - name: Check the binary
+        run: |
+          set -euo pipefail
+          bin=src/zebra-crosslink/target/release/zebrad
+          ls -l "$bin"
+          # the exporter is compiled in
+          [ "$(grep -aoF 'Opened metrics endpoint' "$bin" | wc -l)" -ge 1 ] || { echo "::error::no metrics exporter in the binary"; exit 1; }
+          if grep -aqF 'unable to activate configured metrics endpoint' "$bin"; then echo "::error::built without prometheus"; exit 1; fi
+          # needs no newer libc or libstdc++ than the servers have
+          glibc=$(readelf --dyn-syms -W "$bin" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          glibcxx=$(readelf --dyn-syms -W "$bin" | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sort -uV | tail -1)
+          echo "needs GLIBC_$glibc, GLIBCXX_$glibcxx" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(printf '%s\n%s\n' "$glibc" "$MAX_GLIBC" | sort -V | tail -1)" = "$MAX_GLIBC" ] || { echo "::error::needs glibc $glibc > $MAX_GLIBC"; exit 1; }
+          [ "$(printf '%s\n%s\n' "$glibcxx" "$MAX_GLIBCXX" | sort -V | tail -1)" = "$MAX_GLIBCXX" ] || { echo "::error::needs libstdc++ $glibcxx > $MAX_GLIBCXX"; exit 1; }
+
+      # starts a throwaway node (no peers needed, state in memory) and reads its metrics port
+      - name: Start it and read /metrics
+        run: |
+          set -euo pipefail
+          t=$(mktemp -d); mkdir -m 700 "$t/seed"
+          cat > "$t/smoke.toml" <<EOF
+          [crosslink]
+          disable_the_headless_wallet = true
+          seed_file = "$t/seed/secret.seed"
+          [metrics]
+          endpoint_addr = "127.0.0.1:19999"
+          [network]
+          listen_addr = "127.0.0.1:18788"
+          [rpc]
+          listen_addr = "127.0.0.1:18232"
+          enable_cookie_auth = false
+          [state]
+          cache_dir = "$t/data"
+          ephemeral = true
+          [tracing]
+          use_color = false
+          EOF
+          "$PWD/src/zebra-crosslink/target/release/zebrad" --config "$t/smoke.toml" start --headless > "$t/run.log" 2>&1 &
+          pid=$!
+          ok=0
+          for _ in $(seq 1 90); do
+            if curl -fsS -m 2 http://127.0.0.1:19999/metrics -o "$t/metrics.txt" 2>/dev/null && grep -q '^# TYPE' "$t/metrics.txt"; then ok=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          kill "$pid" 2>/dev/null || true
+          if [ "$ok" != 1 ]; then echo "::error::no metrics on 127.0.0.1:19999"; tail -40 "$t/run.log"; exit 1; fi
+          echo "metrics served: $(grep -c '^# TYPE' "$t/metrics.txt") metric families" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir dist
+          name="zebra-crosslink_${TAG}_ubuntu"
+          cp src/zebra-crosslink/target/release/zebrad "dist/$name"
+          chmod 755 "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+          cat "dist/$name.sha256" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Release ${{ needs.plan.outputs.tag }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          name="zebra-crosslink_${TAG}_ubuntu"
+          (cd dist && sha256sum -c "$name.sha256")
+          sha=$(cut -d' ' -f1 "dist/$name.sha256")
+          commit=$(gh api "repos/$UPSTREAM/commits/$TAG" --jq .sha)
+          flags=()
+          [[ "$TAG" == *_rc* ]] && flags+=(--prerelease)
+          cat > notes.md <<EOF
+          Unofficial rebuild of [$UPSTREAM $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) (commit \`$commit\`)
+          with \`--features prometheus\`, so the \`[metrics]\` endpoint works. The source is unchanged. Built on Ubuntu 24.04.
+
+          \`\`\`
+          sha256  $sha  $name
+          \`\`\`
+
+          Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+          gh release create "$TAG" "dist/$name" "dist/$name.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG (with metrics)" --notes-file notes.md "${flags[@]}"
